@@ -58,6 +58,8 @@ The contributions of this study are listed below.
     \item We train a learned update policy that generalizes to start designs it has not seen during training.
 \end{itemize}
 
+All code, results, and trained policies are available at \url{https://github.com/meapersze/cs238-final-project}.
+
 % ---------------------------------------------------------------------------
 \section{Problem Statement}
 The design region is modeled as an $N \times N$ grid of rods, where each rod $r_i$ ($i = 1, \dots, N^2$) has a permittivity $\theta_i$. A design (or configuration, used interchangeably) $\theta$ consists of the permittivities of all rods, such that $\theta \in [-5.25, 1]^{N^2}$. For a given design, the simulator $f$ computes the field and returns the intensity measured at each of the $M$ receivers placed along the edges of the grid, $f(\theta) \in \mathbb{R}^{M}$. We normalize this vector to unit length to obtain the receiver pattern $p(\theta) = f(\theta) / \|f(\theta)\|$. The desired field is specified in the same form, where the target pattern $t \in \mathbb{R}^{M}$ has a nonzero entry for every receiver that should be bright and zero for every other receiver (one bright receiver for the focus task, and three for the pattern task), and is likewise normalized to unit length. The quality of a design is then measured by how closely its receiver pattern matches the target, using the cosine match
