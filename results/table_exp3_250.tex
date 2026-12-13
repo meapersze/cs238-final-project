@@ -1,0 +1,16 @@
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Method & $6 \times 6$ grid & $10 \times 10$ grid \\
+\midrule
+Random search & $0.393 \pm 0.109$ & $0.316 \pm 0.118$ \\
+Cross-entropy method & $0.798 \pm 0.043$ & $0.643 \pm 0.067$ \\
+Greedy lookahead & $0.807 \pm 0.033$ & $\mathbf{0.779} \pm 0.032$ \\
+\midrule
+DQN policy alone, run A & $0.768 \pm 0.145$ & $0.354 \pm 0.160$ \\
+DQN policy alone, run B & $0.617 \pm 0.201$ & $0.283 \pm 0.116$ \\
+\midrule
+DQN + lookahead, run A & $\mathbf{0.864} \pm 0.030$ & $0.756 \pm 0.048$ \\
+DQN + lookahead, run B & $0.852 \pm 0.024$ & $0.730 \pm 0.066$ \\
+DQN + cross-entropy, run A & $0.793 \pm 0.046$ & $0.669 \pm 0.068$ \\
+\bottomrule
+\end{tabular}

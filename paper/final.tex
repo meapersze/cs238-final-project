@@ -1,0 +1,293 @@
+\PassOptionsToPackage{numbers,sort&compress}{natbib}
+\documentclass{article}
+\usepackage[preprint]{neurips_2025}
+\makeatletter
+\renewcommand{\@notice}{}
+\makeatother
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[section]{placeins}
+\usepackage[font=small,labelfont=bf,labelsep=period,skip=6pt]{caption}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{hyperref}
+\graphicspath{{../results/figures/}}
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\bottomfraction}{0.6}
+\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.8}
+\raggedbottom
+
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{Electromagnetic Field Design as a Decision-Making Problem Under Uncertainty}
+\author{%
+  Selin Ertan\\
+  Stanford University\\
+}
+
+\begin{document}
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{abstract}
+The following study explores three decision-making strategies for shaping an electromagnetic field under a limited simulation budget, where every candidate design costs one FDFD simulation solve. Specifically, we consider direct design optimization through iterative methods, one-step online planning with the simulator as the model, and reinforcement learning with a deep Q-network (DQN). We conclude that greedy one-step lookahead is the strongest method when a single design is to be found from scratch on the $10 \times 10$ grid, achieving a cosine match of 0.952 on the focus task and 0.917 on the pattern task after 1,000 simulations, whereas the cross-entropy method remained at 0.935 and 0.855, and ES+Adam at 0.700 and 0.616, respectively. On the smaller $6 \times 6$ grid, greedy lookahead and the cross-entropy method perform equally well. The learned policy, on the other hand, reaches a match of 0.69 on unseen start designs of the $6 \times 6$ grid within 25 simulations, a level the baselines need 143--144 simulations to reach from the same starts. Across both training runs, this corresponds to a 2.9--5.8$\times$ saving at deployment, after a one-time training cost of 20,000 simulations. The best design strategy, however, was observed to be the combination of the two methodologies, where handing the policy's design over to greedy lookahead achieves a match of $0.864 \pm 0.030$ at 250 simulations, compared to 0.807 for lookahead alone and 0.798 for the cross-entropy method alone. It must be noted, however, that these gains did not carry over to the $10 \times 10$ grid under the same training budget, where the two policies raised the match of unseen start designs only from 0.248 to 0.314 and 0.274 within 25 simulations, and handing their designs over to greedy lookahead (0.756 and 0.730 at 250 simulations) fell short of greedy lookahead alone (0.779). As such, the combined design strategy yields the highest payoffs when the same shaping task recurs, while informed local planning remains the better choice for one-off designs.
+\end{abstract}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+Dynamic shaping of electromagnetic fields, which involves altering the properties of a design region so that an incoming wave is redirected into a desired field configuration, is a critical task in wave manipulation. For devices consisting of arrays of rods with adjustable permittivities, shaping the field corresponds to choosing the permittivity of each rod such that the wave arriving at the edges of the array matches a predefined target pattern. Such devices are of particular interest for wave-based computing, where the physics of wave propagation itself performs the computation \cite{hughes2019wave}. In our earlier work, for instance, rod arrays of this kind were trained to classify MNIST digits \cite{ertan_mnist}, which motivates the need for robust methods that can finely shape fields while requiring the minimum number of sequential simulations.
+
+Thanks to advanced simulation software, the problem is deterministic in nature, and we can predict the field outcome of any device configuration given enough computational resources. Yet, the solutions are unknown to the designer until the desired configuration and the parameters that lead to it have already been found. The designer does not know what effect an update to the design region has on the field until a simulation is paid for. As such, we treat field shaping as a problem of decision making under uncertainty, where the uncertainty lies not in the simulator itself but in the designer's lack of information about the map from updates to fields. Being able to take an arbitrary design and come up with a finalized solution through a learned policy that can generalize across various designs is, therefore, of critical importance for producing design configurations during computational tasks in real time.
+
+In this study, we ask the following question. Given an arbitrary desired configuration and an arbitrary initial design, what is the best strategy for shaping the design region configuration to achieve the desired field? To explore this question, we compare three families of decision-making methods, each of which answers this question in increasingly generalizable ways. Direct design optimization methods iteratively sample candidate designs across the whole design space and keep the best ones across generations, one-step online planning methods use the simulator as a one-step model to make locally informed updates until a stopping criterion is met, and reinforcement learning pays a one-time training cost to learn an update policy that can be reused across design tasks. Our research questions, therefore, are listed below.
+\begin{itemize}
+    \item[1.] Which search or planning method achieves the highest match for a single design task under a fixed simulation budget?
+    \item[2.] Can a learned update policy reach comparable match quality on unseen start designs using fewer simulations at deployment?
+    \item[3.] How should a learned policy and an online planner be combined to make the best use of a deployment budget?
+\end{itemize}
+
+The contributions of this study are listed below.
+\begin{itemize}
+    \item We formulate field shaping as an MDP, in which an agent updates one rod at a time and pays one simulation for every update.
+    \item We compare three ways of spending simulations (directly optimizing whole designs \cite[ch.~10]{kochenderfer2022algorithms}, planning one update at a time \cite[ch.~9]{kochenderfer2022algorithms}, and learning a reusable update policy \cite[ch.~17]{kochenderfer2022algorithms}) with every method given the same simulation budget.
+    \item We train a learned update policy that generalizes to start designs it has not seen during training.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Problem Statement}
+The design region is modeled as an $N \times N$ grid of rods, where each rod $r_i$ ($i = 1, \dots, N^2$) has a permittivity $\theta_i$. A design (or configuration, used interchangeably) $\theta$ consists of the permittivities of all rods, such that $\theta \in [-5.25, 1]^{N^2}$. For a given design, the simulator $f$ computes the field and returns the intensity measured at each of the $M$ receivers placed along the edges of the grid, $f(\theta) \in \mathbb{R}^{M}$. We normalize this vector to unit length to obtain the receiver pattern $p(\theta) = f(\theta) / \|f(\theta)\|$. The desired field is specified in the same form, where the target pattern $t \in \mathbb{R}^{M}$ has a nonzero entry for every receiver that should be bright and zero for every other receiver (one bright receiver for the focus task, and three for the pattern task), and is likewise normalized to unit length. The quality of a design is then measured by how closely its receiver pattern matches the target, using the cosine match
+\begin{equation}
+  m(\theta) = \frac{p(\theta)^\top t}{\|p(\theta)\|\,\|t\|} = p(\theta)^\top t.
+\end{equation}
+Since all intensities and target entries are nonnegative, $m(\theta) \in [0, 1]$, where a value of 1 corresponds to a perfect match with the target pattern. It must be noted that the cosine match depends only on the shape of the receiver pattern, and not on the total power reaching the receivers.
+
+Every evaluation of $m$ requires exactly one simulation. As such, the problem we study is maximizing $m(\theta)$ subject to a budget of $B$ simulator calls, and every method in this study is compared by the best match it has found as a function of the number of simulations used.
+
+For the learned policy (Experiment 3), we formulate the problem as an MDP. The state $s_t$ consists of the current rod permittivities (scaled to $[0, 1]$), the current receiver pattern $p(\theta_t)$, and the fraction of updates remaining in the episode. The action space $\mathcal{A}$ consists of $2N^2$ discrete updates, namely $(r_i, +\varepsilon)$ and $(r_i, -\varepsilon)$ for each rod $r_i$, which add or subtract $\varepsilon = 0.5$ from the permittivity $\theta_i$ of rod $r_i$, clipped to the design range. An action, therefore, changes exactly one rod, and one simulation is required to observe its effect. Each episode starts from a random initialization around the uniform design, in which every rod is set to $\theta_i = 0.5$ plus noise sampled from $\mathcal{N}(0, 0.25^2)$, and lasts for a horizon of $T = 25$ updates. We define the reward as
+\begin{equation}
+  r_t = 10\,\big(m(\theta_{t+1}) - m(\theta_t)\big).
+\end{equation}
+That is, after every update the agent receives the change in match that the update produced, multiplied by 10. An update that improves the match yields a positive reward, and an update that makes the match worse yields a negative reward. When these rewards are summed over an episode, every intermediate match value cancels out, leaving only the difference between the final and the starting match
+\begin{equation}
+  \sum_{t=0}^{T-1} r_t = 10\,\big(m(\theta_T) - m(\theta_0)\big).
+\end{equation}
+As such, an agent that maximizes its total reward over an episode also maximizes the match of the design it ends the episode with. The values of all parameters are given in Tables~\ref{tab:setup} and~\ref{tab:hyper}.
+
+% ---------------------------------------------------------------------------
+\section{Related Work}
+Inverse design of photonic devices has traditionally been approached with gradient-based methods. In particular, adjoint methods compute the gradient of the objective with respect to every design parameter at the cost of a small number of additional simulations, which has enabled the design of compact devices such as on-chip wavelength demultiplexers \cite{piggott2015inverse}, and a broad overview of these methods is given by \cite{molesky2018inverse}. The simulator used in this study, Ceviche \cite{hughes2019forward}, was itself developed to provide such gradients through automatic differentiation of Maxwell's equations, in both forward and reverse mode. It must be noted, however, that gradient-based methods require access to the internals of the simulator. In this study, we treat the simulator as a black box that only returns the receiver intensities, which is closer to the setting of real hardware, where only measurements are available.
+
+For black-box optimization, the cross-entropy method \cite{deboer2005cem} and evolution strategies \cite{salimans2017es} are two well-established approaches. The cross-entropy method iteratively refits a sampling distribution to the best-performing (elite) samples, whereas evolution strategies estimate a search gradient from random perturbations and follow it. In our implementation, this gradient estimate is passed to the Adam optimizer \cite{kingma2015adam}. Both methods spend their entire budget on a single design task, and keep no information once the task is completed.
+
+For learning-based approaches, deep Q-networks \cite{mnih2015dqn} combine Q-learning with a neural network approximation of the action-value function, experience replay \cite{lin1992replay}, and a target network. Double Q-learning \cite{vanhasselt2016double} further reduces the overestimation of action values by decoupling the selection of an action from its evaluation. All of the methods used in this study are presented within a common framework by \cite{kochenderfer2022algorithms}, which we follow throughout.
+
+In this study, we position our work at the intersection of these three lines of research. Namely, the setting is black-box (the simulator is only observed after the updates, and the field is never differentiated), simulation-constrained (every update costs one simulation), and reusable (a learned policy can reuse what it has learned across design tasks), and we compare methods from each line under the same simulation budget.
+
+% ---------------------------------------------------------------------------
+\section{Approach}
+We compare three families of methods, each of which represents a different answer to the question of how simulations should be spent. All methods are charged exactly one simulation per evaluation of the match $m$, and log the best match found after every step.
+
+\paragraph{Direct design optimization} The first family \cite[ch.~10]{kochenderfer2022algorithms} searches directly over the design space $[-5.25, 1]^{N^2}$, treating the match $m(\theta)$ as a black-box objective. We include four methods. Random search samples designs uniformly from the design space and serves as a baseline to demonstrate that the remaining methods perform better than chance. A genetic algorithm keeps the top-$K$ designs and creates children by perturbing them with Gaussian noise whose standard deviation decays over time. The cross-entropy method \cite{deboer2005cem} samples a population of designs from a Gaussian distribution and refits the distribution to the elite fraction of the population. Lastly, evolution strategies with Adam (ES+Adam) \cite{salimans2017es,kingma2015adam} estimate the gradient of $m$ from random perturbations and follow it with the Adam optimizer. These methods are a reasonable answer to our question since they make no assumptions about the structure of the problem and spread the simulations across the entire design space. Furthermore, ES+Adam is the optimizer used in our earlier work, and therefore serves as the reference point for our existing approach.
+
+\paragraph{One-step online planning} The second family \cite[ch.~9]{kochenderfer2022algorithms} does not search the whole design space, but makes locally informed updates instead. Specifically, greedy one-step lookahead starts from the current design, samples $k = 12$ random single-rod updates of size $\varepsilon = 0.5$, simulates each of them, and moves to the best one only if it improves the match, repeating this process until the budget is exhausted. In doing so, the simulator is used as a perfect one-step model of the environment, since the simulator is deterministic and the outcome of each candidate update is known exactly once it has been simulated. This method is a reasonable answer to our question since it tests whether myopic but informed updates outperform global but uninformed search under the same budget.
+
+\paragraph{Reinforcement learning} The third family \cite[ch.~17]{kochenderfer2022algorithms} learns an update policy for the MDP defined in the Problem Statement. We use Q-learning with a neural network approximation of the action-value function $Q(s, a)$, i.e.\ a deep Q-network (DQN) \cite{mnih2015dqn}. Transitions are stored in a replay buffer \cite{lin1992replay}, from which minibatches are sampled to update the network, and the targets are computed with a separate target network $Q^{-}$ that is synchronized periodically, using the Double-DQN target \cite{vanhasselt2016double}
+\begin{equation}
+  y = r + \gamma\, Q^{-}\!\big(s', \arg\max_{a'} Q(s', a')\big).
+\end{equation}
+The network is trained by minimizing the Huber loss \cite{huber1964robust} of the temporal-difference (TD) error $e = Q(s, a) - y$, namely the difference between the network's current estimate and the target above, averaged over each minibatch
+\begin{equation}
+  L(e) =
+  \begin{cases}
+    \tfrac{1}{2}\, e^2 & \text{if } |e| \leq 1, \\[2pt]
+    |e| - \tfrac{1}{2} & \text{if } |e| > 1.
+  \end{cases}
+\end{equation}
+That is, the loss behaves like the squared error for small TD errors and like the absolute error for large ones, such that its gradient with respect to $e$ is always bounded between $-1$ and $1$. As such, a single transition with an unusually large TD error, which is common early in training when the target network's estimates are still poor, cannot produce an excessively large update to the network weights. Actions are chosen with an $\epsilon$-greedy strategy
+ whose exploration rate decays linearly over training. This method is a reasonable answer to our question since the cost of learning is paid only once during training, after which the policy can be deployed on new start designs at the cost of one simulation per update.
+
+It must be noted that the key difference between these families lies in what happens to the information gathered during the search. The first two families discard everything they learn after every design task, and every new task must be solved from scratch. The third family, on the other hand, pays a one-time training cost and reuses what it has learned across design tasks. As such, we expect the learned policy to be more efficient at deployment, but only worthwhile when the same shaping task recurs many times.
+
+% ---------------------------------------------------------------------------
+\section{Experiments}
+All our experiments model the design region with Ceviche \cite{hughes2019forward} as a grid of rods, with a single source on the left edge and receivers along the bottom, right, and top edges of the grid. All designs start from a uniform configuration in which every rod has a permittivity of $\theta_i = 0.5$. Two target patterns were defined, namely the focus task, in which a single receiver in the middle of the right edge should be bright, and the pattern task, in which three receivers (one low and one high on the right edge, and one on the top edge) should be bright. As a baseline, the match of the start design on the $10 \times 10$ grid is 0.209 for the focus task and 0.410 for the pattern task.
+
+As it may be seen in Figure~\ref{fig:setup}, the design region with no input signal consists only of the rod grid, the source on the left edge, and the receivers along the remaining edges (a). Once the 6 GHz input signal is switched on, the wave enters from the left and spreads across the uniform start design, which favors no particular receiver and disperses power along all three edges (b). The target receivers for the two tasks are placed by the same fractions of the grid on both the $10 \times 10$ and the $6 \times 6$ grids, such that the focus target always sits in the middle of the right edge and the three pattern targets always sit low and high on the right edge and in the middle of the top edge (c, d).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_setup}
+\caption{Simulation setup at the uniform start design ($\theta_i = 0.5$ for every rod). (a) The $10 \times 10$ design region with no input signal, showing the rods (grey), the source on the left edge (blue), and the receivers along the bottom, right, and top edges (grey lines). (b) The same region with the 6 GHz input signal switched on, showing the field intensity $|E_z|^2$. (c, d) The target receivers for the focus task (orange) and the pattern task (teal) on the $10 \times 10$ grid used in Experiments 1--2 and the $6 \times 6$ grid used in Experiment 3.}
+\label{fig:setup}
+\end{figure}
+
+All budgets in this study are counted in simulations, where one simulation is a single call to the Ceviche solver for a single design, and is the only way to observe the match of that design. It must be noted that the methods spend simulations at different rates. A greedy lookahead step costs 12 simulations (one per candidate update), a cross-entropy generation costs 24 (one per member of the population), and a single DQN update costs one. The experiments, furthermore, use different budgets because they answer different questions. Experiments 1 and 2 measure how well each method solves a single design task from scratch, and give every method 1,000 simulations from the uniform start design. Experiment 3 measures how well a learned policy solves new design tasks after it has been trained. Training costs 20,000 simulations, paid only once (800 episodes of 25 updates each), after which every new start design is given a deployment budget of 250 simulations. Within this deployment budget, the policy's 25 updates cost 25 simulations, one per update (the match of the start design is known and is not counted). As such, the budgets of Experiments 1--2 and Experiment 3 are not directly comparable, and the methods are only compared within each experiment, under the same budget.
+
+Experiment 1 compares the four direct design optimization methods on the $10 \times 10$ grid, with a budget of 1,000 simulations per run and 3 seeds per method and task. Experiment 2 evaluates greedy one-step lookahead on the same grid with the same budget and seeds, so that its results can be compared directly with those of Experiment 1. To ensure that the conclusions of Experiments 1 and 2 do not depend on the grid size, we additionally repeat both experiments on the $6 \times 6$ grid used in Experiment 3, with the same budget and seeds. Experiment 3 trains the DQN update policy on the smaller $6 \times 6$ grid for the pattern task, which is the harder of the two tasks. The policy is trained for 800 episodes (20,000 simulations) in two independent runs, run A and run B, which use the same settings except for the number of parallel workers used to collect episodes (4 and 2, respectively). To test whether the learned policy carries over to a larger design region, we additionally repeat both training runs on the $10 \times 10$ grid, with the same settings as runs A and B, respectively. The trained policies are then evaluated on 10 randomly initialized start designs that were not seen during training, and compared against random search, the cross-entropy method, and greedy lookahead, each of which is given 250 simulations from the same 10 start designs (with a separate set of 10 held-out start designs on each grid). Finally, we also evaluate a hand-off strategy in which the policy makes its 25 updates, after which greedy lookahead (or the cross-entropy method) continues from the best design found by the policy, for a total of 250 simulations. All values needed to reproduce these experiments are given in Tables~\ref{tab:setup} and~\ref{tab:hyper}.
+
+\begin{table}[t]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\caption{Simulation environment details.}
+\label{tab:setup}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\multicolumn{3}{@{}l}{\textbf{Shared by all experiments}} \\
+\midrule
+Solver & \multicolumn{2}{l}{2D FDFD ($E_z$), Ceviche \cite{hughes2019forward}} \\
+Source & \multicolumn{2}{l}{6 GHz, left edge, middle row} \\
+Rods & \multicolumn{2}{l}{radius 10 mm, gap 1 mm} \\
+Permittivity range & \multicolumn{2}{l}{$\theta_i \in [-5.25,\, 1.0]$} \\
+Cell size & \multicolumn{2}{l}{1.7 mm} \\
+\midrule
+ & \textbf{Experiments 1--2} & \textbf{Experiment 3} \\
+\midrule
+Grid & $10 \times 10$ rods (and $6 \times 6$) & $6 \times 6$ rods (and $10 \times 10$) \\
+Receivers (bottom, right, top) & 30 (18 on $6 \times 6$) & 18 (30 on $10 \times 10$) \\
+Tasks & focus and pattern & pattern \\
+Initialization & $\theta_i = 0.5$ & $\theta_i = 0.5 + \mathcal{N}(0, 0.25^2)$ \\
+Simulation budget & 1,000 per run & 20,000 for training, 250 at deployment \\
+Repetitions & 3 seeds & 2 training runs per grid, 10 held-out starts \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\caption{Method hyperparameters.}
+\label{tab:hyper}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Method & Hyperparameters \\
+\midrule
+Random search & 24 designs per round \\
+Genetic (top-$K$) & $K = 6$, 4 children per parent, $\sigma = 1.0$ with decay 0.995 \\
+Cross-entropy method & population 24, elite fraction 25\%, $\sigma_0 = 1.5$ \\
+ES + Adam & 20 perturbations per step, $\sigma = 1.0$, learning rate $\eta = 0.2$ \\
+Greedy lookahead & 12 single-rod updates per step, $\varepsilon = 0.5$ \\
+\midrule
+\multicolumn{2}{@{}l}{DQN} \\
+\quad Actions & $2N^2$ single-rod updates (rod $r_i$, $\pm\varepsilon$), horizon $T = 25$ \\
+\quad Network & MLP (ReLU), 55--128--128--72 on $6 \times 6$ and 131--128--128--200 on $10 \times 10$ \\
+\quad Training & 800 episodes, discount $\gamma = 0.95$, Adam with learning rate $10^{-3}$ \\
+\quad Replay buffer & 20,000 transitions (all of training), minibatch 64 \\
+\quad Updates & 2 per step, target network synced every 250 updates \\
+\quad Exploration & $\epsilon$-greedy, 1.0 to 0.05 over the first 15,000 steps \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------------------
+\section{Results}
+\subsection{Quantitative Results}
+All values reported in this section are cosine matches $m(\theta)$, given as the mean best match found within a given number of simulations, $\pm$ one standard deviation over the 3 seeds in Experiments 1--2 and over the 10 held-out start designs in Experiment 3. As a reference point, the uniform start design scores 0.209 on the focus task and 0.410 on the pattern task on the $10 \times 10$ grid, and the held-out start designs score 0.31 on average on the $6 \times 6$ grid.
+
+\paragraph{The $6 \times 6$ grid} We will first start by analyzing the results on the smaller grid. As it may be seen in the top row of Figure~\ref{fig:exp12} and in the $6 \times 6$ columns of Table~\ref{tab:grid}, greedy lookahead and the cross-entropy method are effectively tied after 1,000 simulations in Experiments 1--2, reaching $0.937 \pm 0.016$ and $0.939 \pm 0.003$ on the focus task, and $0.884 \pm 0.017$ and $0.876 \pm 0.020$ on the pattern task, with differences well within one standard deviation across seeds. The genetic algorithm (0.880 and 0.756), ES+Adam (0.851 and 0.640), and random search (0.681 and 0.475) follow in that order on both tasks.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_exp12}
+\caption{Best match found as a function of the number of simulations used in Experiments 1--2, for the focus task (left) and the pattern task (right), on the $6 \times 6$ grid (top) and the $10 \times 10$ grid (bottom). Lines show the mean over 3 seeds and shaded regions show $\pm$ one standard deviation, and the horizontal axis is logarithmic.}
+\label{fig:exp12}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\caption{Best match after 1,000 simulations for Experiments 1--2 on both grid sizes (mean $\pm$ one standard deviation over 3 seeds). The best value in each column is shown in bold.}
+\label{tab:grid}
+\input{../results/table_grid.tex}
+\end{table}
+
+Next, we move on to Experiment 3 on the same grid. As it may be seen in the left panel of Figure~\ref{fig:training}, both runs initially end their episodes below the match they started from, since the agent acts almost entirely at random in the early episodes and random updates tend to make the design worse. As the exploration rate decays, the match at the end of each episode climbs steadily, reaching roughly 0.65 for run A compared to a start match of about 0.33, whereas run B is noticeably noisier, stalls for a period around episode 300, and settles lower (about 0.55) after a peak of a similar value. These results indicate that the agent learns a meaningful update policy within the 20,000-simulation training budget.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_exp3_training}
+\caption{Training curves of the DQN update policy for run A (4 workers) and run B (2 workers), on the $6 \times 6$ grid (left) and the $10 \times 10$ grid (right). The top panels show the match at the end of each training episode against the match the episodes start from (dashed), where dots are individual training rounds and lines a trailing mean over 40 episodes, and the bottom panels show the $\epsilon$-greedy exploration rate. Since the policy is still exploring during training, these curves understate the performance of the trained policy, which is evaluated without exploration in Figure~\ref{fig:heldout}.}
+\label{fig:training}
+\end{figure}
+
+The left panel of Figure~\ref{fig:heldout} and Table~\ref{tab:exp3_25} show the results on the 10 held-out start designs, whose mean match before any updates is 0.31. Within its 25 updates (25 simulations, one per update), the policy from run A reaches a match of $0.694 \pm 0.133$, and the policy from run B reaches $0.579 \pm 0.176$. The baselines given the same 25 simulations reach only 0.473 (cross-entropy method), 0.421 (greedy lookahead), and 0.332 (random search). To quantify this saving, we count how many simulations each baseline needs before its mean best match first reaches the policy's value after 25 simulations. The cross-entropy method and greedy lookahead need 143 and 144 simulations, respectively, to reach the level of run A, and 71 and 72 simulations to reach the level of run B, whereas random search reaches neither level within 250 simulations. This corresponds to a saving of 2.9--5.8$\times$ at deployment (72/25 for run B and 144/25 for run A). It must be noted, however, that this saving comes after a one-time training cost of 20,000 simulations.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_exp3_heldout}
+\caption{Best match as a function of the number of simulations used at deployment, from the same 10 held-out start designs, on the $6 \times 6$ grid (left) and the $10 \times 10$ grid (right). The DQN policy (run A) makes 25 updates and then either keeps updating on its own (DQN alone, dashed) or hands its best design over to greedy lookahead (dotted line), and the baselines start from the same designs. Lines show the mean and shaded regions show $\pm$ one standard deviation. The results of run B are given in Tables~\ref{tab:exp3_25} and~\ref{tab:exp3_250}.}
+\label{fig:heldout}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Best match on the 10 held-out start designs after 25 simulations, the budget of the policy's 25 updates (mean $\pm$ one standard deviation over start designs). Best value per column in bold.}
+\label{tab:exp3_25}
+\input{../results/table_exp3_25.tex}
+
+\vspace{10pt}
+\caption{Best match on the 10 held-out start designs after the full deployment budget of 250 simulations (mean $\pm$ one standard deviation over start designs). The DQN policy alone keeps updating in back-to-back episodes of 25 updates, whereas the DQN + lookahead and DQN + cross-entropy rows use the policy for the first 25 simulations and then hand its design over to that method for the remaining simulations. Best value per column in bold.}
+\label{tab:exp3_250}
+\input{../results/table_exp3_250.tex}
+\end{table}
+
+As it may be seen in Table~\ref{tab:exp3_250}, when the policy hands its design over to greedy lookahead, the combination achieves the highest match of all methods at 250 simulations, with $0.864 \pm 0.030$ for run A and $0.852 \pm 0.024$ for run B, compared to $0.807 \pm 0.033$ for greedy lookahead alone and $0.798 \pm 0.043$ for the cross-entropy method alone. Handing the design over to the cross-entropy method, on the other hand, does not help ($0.793 \pm 0.046$), which we believe is due to the wide initial spread of the cross-entropy method's sampling distribution discarding the design found by the policy. The policy alone, furthermore, plateaus at $0.768 \pm 0.145$ for run A and $0.617 \pm 0.201$ for run B when it keeps updating for the full 250 simulations. These results indicate that the policy is most useful for its first 25 updates, and provides a strong starting point that a local planner can refine, whereas a global search method throws this starting point away.
+
+\paragraph{The $10 \times 10$ grid} On the larger grid, greedy lookahead achieved the highest match on both tasks in Experiments 1--2, as it may be seen in the bottom row of Figure~\ref{fig:exp12} and in the $10 \times 10$ columns of Table~\ref{tab:grid}, reaching $0.952 \pm 0.004$ on the focus task and $0.917 \pm 0.005$ on the pattern task after 1,000 simulations. The cross-entropy method came close on the focus task ($0.935 \pm 0.002$) but fell further behind on the pattern task ($0.855 \pm 0.010$), whereas the genetic algorithm reached 0.874 and 0.655, and ES+Adam reached 0.700 and 0.616, respectively. Random search, as expected, performed the worst on both tasks (0.295 and 0.360). It must also be noted that greedy lookahead was already ahead of all other methods after only 100 simulations (0.656 and 0.680), indicating that its advantage lies not only in its final value but also in how quickly it improves. Yet, the gap between greedy lookahead and the cross-entropy method widens on the pattern task, likely because three receivers must be matched simultaneously, which makes informed local updates more valuable than global search. We find the results of ES+Adam particularly notable, as it showed both a lower final match and the largest variance across seeds on the focus task ($\pm 0.190$).
+
+In Experiment 3, on the other hand, neither policy trained on the larger grid learned a useful update policy within the same training budget. As it may be seen in the right panel of Figure~\ref{fig:training}, run A ends its episodes at most roughly 0.1 above the match it started from, whereas run B never rises above it. On the held-out start designs (right panel of Figure~\ref{fig:heldout} and Table~\ref{tab:exp3_25}), the two policies improve the mean match only from 0.248 to $0.314 \pm 0.146$ (run A) and $0.274 \pm 0.113$ (run B) within their 25 updates, which is below the cross-entropy method (0.455) and greedy lookahead (0.326) given the same 25 simulations, such that no deployment saving remains. Consequently, the hand-off no longer helps, as handing the policy's design over to greedy lookahead reaches $0.756 \pm 0.048$ (run A) and $0.730 \pm 0.066$ (run B) at 250 simulations, below greedy lookahead alone ($0.779 \pm 0.032$), and handing it over to the cross-entropy method reaches only $0.669 \pm 0.068$ (run A). The policies alone, furthermore, plateau at $0.354 \pm 0.160$ and $0.283 \pm 0.116$, respectively.
+
+\paragraph{Scalability} Comparing the two grids, we observe that the methods scale very differently as the number of rods grows from 36 to 100. Greedy lookahead is the only method whose final match does not drop on the larger grid in Experiments 1--2 (0.937 to 0.952 on the focus task, and 0.884 to 0.917 on the pattern task), which we believe is because its cost per step (12 simulations) does not depend on the number of rods, and a single-rod update remains equally informative on a larger grid. The cross-entropy method holds on the focus task (0.939 to 0.935) but falls behind on the pattern task (0.876 to 0.855), and on the held-out start designs of Experiment 3 it drops from 0.798 to 0.643 at 250 simulations, whereas greedy lookahead only drops from 0.807 to 0.779. The remaining search methods degrade the most, most markedly random search (0.681 to 0.295 on the focus task) and ES+Adam (0.851 to 0.700), since the dimension of the design space they search grows from 36 to 100. The learned policy, however, does not scale under a fixed training budget, as the match it gains within its 25 updates falls from 0.38 and 0.27 (runs A and B) to 0.07 and 0.03, and its deployment saving disappears entirely. We believe this is because the problem grows considerably while the training budget stays the same. Namely, the policy must choose among 200 actions instead of 72, observes a 131-dimensional state instead of a 55-dimensional one, and can change at most 25 of the 100 rods within an episode. As such, the training cost of the learned policy must grow with the size of the design region, whereas greedy lookahead scales at no additional cost.
+
+\FloatBarrier
+\subsection{Qualitative Results}
+\paragraph{The $6 \times 6$ grid} As it may be seen in the left half of Figure~\ref{fig:qual_search}, the uniform start designs scatter the incoming wave across the whole grid, such that power reaches all receivers at once and the match stays low (0.336 on the focus task and 0.399 on the pattern task). The best designs found by greedy lookahead, on the other hand, turn only a small number of rods metallic ($\theta_i < 0$), namely 11 of the 36 rods for the focus task and 5 for the pattern task. These metallic rods act as walls that confine the wave into narrow channels, along which the field forms a chain of bright spots leading towards the target receivers. For the focus task, this chain runs along the source row towards the middle of the right edge, whereas for the pattern task the field splits into several branches that bend towards the top and right targets.
+
+\begin{figure}[tb]
+\centering
+\includegraphics[width=\textwidth]{fig_qual_search}
+\caption{Field intensity $|E_z|^2$ of the start designs and of the best designs found by greedy lookahead after 1,000 simulations (best of 3 seeds), for the focus task (top) and the pattern task (bottom) on both grids. Filled rods are metallic ($\theta_i < 0$), and the target receivers are shown in teal.}
+\label{fig:qual_search}
+\end{figure}
+
+Figure~\ref{fig:qual_dqn} shows the same progression for the learned policy, on the held-out start design where run A performed best. Within its 25 updates, the policy changes 12 of the 36 rods, most notably making the right-edge rod in the source row metallic and the rod below it transparent, which blocks the straight path of the wave and steers power towards the off-center targets, raising the match from 0.312 to 0.833. Greedy lookahead then refines this design over the remaining 224 simulations by adjusting 10 rods, including making the neighboring rod in the source row metallic as well, which raises the match to 0.888 while preserving the overall structure of the policy's design. As such, the policy does most of the work within its first 25 simulations, and the planner only fine-tunes the result.
+
+\begin{figure}[tb]
+\centering
+\includegraphics[width=0.85\textwidth]{fig_qual_dqn}
+\caption{Field intensity $|E_z|^2$ on the held-out start design where DQN run A performed best, showing the start design (left), the design after the policy's 25 updates (25 simulations, middle), and the design after the hand-off to greedy lookahead (250 simulations in total, right). Filled rods are metallic ($\theta_i < 0$).}
+\label{fig:qual_dqn}
+\end{figure}
+
+To understand what the policy has learned, we analyzed the updates made by both runs on the held-out starts. Both policies update only a small number of rods (8.3 and 9.2 of the 36 rods per episode on average, for runs A and B respectively), and both make the right-edge rod in the source row more metallic and the rod below it more transparent, which blocks the straight path of the wave through the grid and steers power towards the off-center targets. We find this result particularly interesting, as it indicates that two independently trained policies discovered the same physically interpretable strategy. The two runs differ, however, in how they apply it. Replaying run A's action sequence from one start design open-loop on the remaining starts works nearly as well as running the policy closed-loop (0.709 versus 0.678), indicating that run A has learned a fixed recipe, whereas run B's replayed sequence performs considerably worse (0.383 versus 0.605), indicating that run B reacts to the measured pattern. Finally, the episodes in which the policy gets stuck are caused by repeated updates on rods that are already at a bound of the design range, which have no effect on the design (4.3 and 6.2 of the 25 updates on average).
+
+\paragraph{The $10 \times 10$ grid} As it may be seen in the right half of Figure~\ref{fig:qual_search}, the best designs found by greedy lookahead on the larger grid follow the same principle. Namely, 9 of the 100 rods are turned metallic for the focus task and 10 for the pattern task, and the field once again forms a chain of bright spots along the source row for the focus task and splits into branches towards the top and right targets for the pattern task. This result is worth noticing, since greedy lookahead has no notion of structure and only ever updates one rod at a time, yet on both grids and both tasks it arrives at designs that resemble waveguides. The policies trained on the larger grid, on the other hand, behave very differently from their $6 \times 6$ counterparts. They update only 5.0 (run A) and 6.1 (run B) of the 100 rods per episode on average, 7.1 and 6.2 of their 25 updates have no effect because the rod is already at a bound of the design range, and 8.4 and 10.7 of them lower the match. That is, both policies repeatedly update the same handful of rods and never build a channel towards the targets.
+
+\paragraph{Scalability} Comparing the two grids, the number of metallic rods in the best designs stays roughly the same (5 to 11 on the $6 \times 6$ grid and 9 to 10 on the $10 \times 10$ grid), even though the larger grid has nearly three times as many rods. This indicates that the structure required to shape the field does not grow with the size of the design region, which explains why greedy lookahead, which builds this structure one rod at a time, scales well. The learned policies, by contrast, touch fewer rods on the larger grid (5.0 and 6.1 per episode, compared to 8.3 and 9.2 on the smaller grid) and make more updates that lower the match (8.4 and 10.7, compared to 6.5 and 6.8), which indicates that, within the same training budget, they have not learned which of the 100 rods matter for the target pattern.
+
+% ---------------------------------------------------------------------------
+\section{Discussion and Conclusion}
+As far as raw match values are concerned, greedy lookahead was the strongest method for a single design task on the $10 \times 10$ grid, reaching the highest match on both tasks at both 100 and 1,000 simulations, and performed as well as the cross-entropy method on the $6 \times 6$ grid. The learned update policy, on the other hand, reached a given match level with far fewer simulations at deployment on the $6 \times 6$ grid, and the combination of the two achieved the highest match on held-out start designs. Yet, it must also be acknowledged that the two policies trained on the $10 \times 10$ grid with the same budget barely improved their start designs, which indicates that the training budget must grow with the size of the design region. As such, our results suggest that learning a reusable policy pays off when the same shaping task recurs many times, while informed local planning remains the better choice for one-off designs. The difference between runs A and B, however, must also be acknowledged. With identical settings apart from the number of workers, run A reached a held-out match of 0.69 after 25 simulations whereas run B reached 0.58. This spread indicates that a single trained policy may not be representative.
+
+It must be noted that an important limitation of this study is the coarse resolution of the simulation grid. Due to compute constraints, all experiments were run with 1.7 mm cells rather than the 0.84 mm cells of the standard environment. To quantify the effect of this choice, we compared the receiver patterns produced by the coarse and fine simulators on 20 identical designs. The cosine similarity between the two was 0.93 ($6 \times 6$) and 0.88 ($10 \times 10$) for designs near the start design, but dropped to 0.66 and 0.81, respectively, for uniform-random designs. As such, the comparisons between methods presented in this study are valid within the coarse testbed, but the designs themselves may not transfer exactly to the full-resolution simulator.
+
+Furthermore, each trained policy is specific to a single fixed target pattern, and a new target requires a new policy to be trained. Combined with the one-time training cost of 20,000 simulations, this implies that the learned policy only pays off when the same shaping task is repeated many times, which is the research setting we are ultimately interested in, but not the setting of a one-off design. Similarly, an important assumption made throughout this study is that the simulator is deterministic, such that the same design always produces the same field. The uncertainty the designer faces is, therefore, not noise in the measurements but ignorance of the map from updates to fields, which can only be resolved by paying for simulations.
+
+Future work will need to address these limitations. First, target-conditioned policies, which receive the target pattern as part of their state, would allow a single policy to be reused across different shaping tasks. Second, training at full resolution would remove the fidelity gap described above. Lastly, we hope to move from simulation to real hardware, where noisy and sparse measurements turn the problem into a partially observable Markov decision process (POMDP), which we believe is the ultimate goal of learning to shape electromagnetic fields.
+
+% ---------------------------------------------------------------------------
+\section*{AI Disclosure}
+Claude (Anthropic)'s Opus 5.5 model was used to implement experiment code, monitor the experiments after they were pushed, generate the figures and tables showcased in the paper, and set up this LaTeX template. The paper's content was written, reviewed, and edited by the author. The experiment design and the analysis conducted on the data afterwards are the author's original work, and the agent was used exclusively for implementation purposes.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

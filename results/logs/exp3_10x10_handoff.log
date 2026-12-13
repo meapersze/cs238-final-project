@@ -1,0 +1,12 @@
+[handoff] lookahead 10x10 start 0: 0.3400 -> 0.7007
+[handoff] lookahead 10x10 start 1: 0.5177 -> 0.8382
+[handoff] lookahead 10x10 start 2: 0.5640 -> 0.8102
+[handoff] lookahead 10x10 start 3: 0.3060 -> 0.7922
+[handoff] lookahead 10x10 start 4: 0.1214 -> 0.6739
+[handoff] lookahead 10x10 start 5: 0.1204 -> 0.7464
+/Users/susanzhang/anaconda3/envs/PHOS/lib/python3.14/site-packages/joblib/externals/loky/process_executor.py:787: UserWarning: A worker stopped while some jobs were given to the executor. This can be caused by a too short worker timeout or by a memory leak.
+  warnings.warn(
+[handoff] lookahead 10x10 start 6: 0.4302 -> 0.7707
+[handoff] lookahead 10x10 start 7: 0.1942 -> 0.7469
+[handoff] lookahead 10x10 start 8: 0.2327 -> 0.7178
+[handoff] lookahead 10x10 start 9: 0.3092 -> 0.7656
